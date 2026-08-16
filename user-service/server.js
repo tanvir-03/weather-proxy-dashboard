@@ -1,116 +1,168 @@
 const express = require('express');
 const session = require('express-session');
-const axios = require('axios');
 const passport = require('passport');
 const GitHubStrategy = require('passport-github2').Strategy;
+const axios = require('axios');
 const path = require('path');
+const { authenticator } = require('otplib');
+const qrcode = require('qrcode');
 
-// Read config from the root .env file
 require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 
 const app = express();
 const port = process.env.USER_PORT || 4000;
 
-// 1. Session Configuration
 app.use(session({
   secret: process.env.SESSION_SECRET,
   resave: false,
   saveUninitialized: false
 }));
 
-// 2. Initialize Passport
 app.use(passport.initialize());
 app.use(passport.session());
 
-// Serialize user into the session
 passport.serializeUser((user, done) => done(null, user));
 passport.deserializeUser((obj, done) => done(null, obj));
 
-// 3. Configure GitHub Strategy
 passport.use(new GitHubStrategy({
     clientID: process.env.GITHUB_CLIENT_ID,
     clientSecret: process.env.GITHUB_CLIENT_SECRET,
     callbackURL: `http://localhost:${port}/auth/github/callback`
   },
   (accessToken, refreshToken, profile, done) => {
-    // In a real app, you'd save the profile to a database here.
-    // For our microservice, we just pass the profile into the session.
     return done(null, profile);
   }
 ));
 
-// 4. Routes
-// 1. The Home Page
+// --- THE UI ROUTES ---
+
+// 1. Home Page 
 app.get('/', (req, res) => {
-    if (req.isAuthenticated()) {
-      // If logged in, show a button to the Dashboard
-      res.send(`Welcome back, ${req.user.username}! Go to My Dashboard`);
-    } else {
-      // If logged out, show the Login button
-      res.send(`Weather Proxy App Log in with GitHub`);
-    }
-  });
-  
-// The route that sends the user to GitHub
+  if (req.isAuthenticated()) {
+    res.send(`
+      <div style="font-family: sans-serif; padding: 20px;">
+        <h1>Welcome back, ${req.user.username}!</h1>
+        <a href="/api/dashboard">
+          <button style="padding: 10px 20px; font-size: 16px; cursor: pointer; margin-right: 10px;">Go to My Dashboard</button>
+        </a>
+        <a href="/api/profile">
+          <button style="padding: 10px 20px; font-size: 16px; cursor: pointer;">View Profile</button>
+        </a>
+      </div>
+    `);
+  } else {
+    res.send(`
+      <div style="font-family: sans-serif; padding: 20px;">
+        <h1>Weather Proxy App</h1>
+        <a href="/auth/github">
+          <button style="padding: 10px 20px; font-size: 16px; cursor: pointer; background: #333; color: white;">Log in with GitHub</button>
+        </a>
+      </div>
+    `);
+  }
+});
+
 app.get('/auth/github', passport.authenticate('github', { scope: [ 'user:email' ] }));
-  
-// 2. The Updated Callback Route
+
 app.get('/auth/github/callback', 
-    passport.authenticate('github', { failureRedirect: '/' }),
-    (req, res) => {
-      // Redirect back to the home page after successful login
-      res.redirect('/');
-    }
+  passport.authenticate('github', { failureRedirect: '/' }),
+  (req, res) => res.redirect('/')
 );
 
-// The route that sends the user to GitHub
-// app.get('/auth/github', passport.authenticate('github', { scope: [ 'user:email' ] }));
-
-// // The route GitHub sends the user back to
-// app.get('/auth/github/callback', 
-//   passport.authenticate('github', { failureRedirect: '/' }),
-//   (req, res) => {
-//     res.redirect('/api/profile');
-//   }
-// );
-
-// A protected route! Only accessible if logged in.
+// 2. Profile Page (Minimal UI)
 app.get('/api/profile', (req, res) => {
+  if (!req.isAuthenticated()) {
+    return res.send(`
+      <div style="font-family: sans-serif; padding: 20px;">
+        <h2>Unauthorized. <a href="/">Click here to log in</a></h2>
+      </div>
+    `);
+  }
+
+  res.send(`
+    <div style="font-family: sans-serif; padding: 20px;">
+      <h2>Your GitHub Profile</h2>
+      <div style="background: #f4f4f4; padding: 15px; border-radius: 8px; display: inline-block; min-width: 300px;">
+        <p><strong>ID:</strong> ${req.user.id}</p>
+        <p><strong>Username:</strong> ${req.user.username}</p>
+        <p><strong>URL:</strong> <a href="${req.user.profileUrl}" target="_blank">${req.user.profileUrl}</a></p>
+      </div>
+      <br><br>
+      <a href="/">
+        <button style="padding: 10px 20px; font-size: 16px; cursor: pointer;">Back to Home</button>
+      </a>
+    </div>
+  `);
+});
+
+// 3. MFA Setup Page (The QR Code UI)
+app.get('/mfa/setup', async (req, res) => {
+  if (!req.isAuthenticated()) return res.redirect('/');
+  
+  const secret = authenticator.generateSecret();
+  req.session.mfaSecret = secret; 
+  
+  const otpauth = authenticator.keyuri(req.user.username, 'Weather Proxy Dashboard', secret);
+  const qrImage = await qrcode.toDataURL(otpauth);
+  
+  res.send(`
+    <div style="font-family: sans-serif; padding: 20px;">
+      <h2>Set up Two-Factor Authentication</h2>
+      <p>1. Scan this QR Code with Microsoft Authenticator:</p>
+      <img src="${qrImage}" alt="QR Code" style="border: 1px solid #ccc; border-radius: 8px;">
+      <p>2. Enter the 6-digit code generated by your app:</p>
+      <form action="/mfa/verify" method="GET">
+        <input type="text" name="token" placeholder="000000" required style="padding: 8px; font-size: 16px;">
+        <button type="submit" style="padding: 8px 16px; font-size: 16px; cursor: pointer;">Verify Code</button>
+      </form>
+    </div>
+  `);
+});
+
+// 4. MFA Verify Action
+app.get('/mfa/verify', (req, res) => {
+  if (!req.isAuthenticated()) return res.redirect('/');
+  
+  const token = req.query.token;
+  const secret = req.session.mfaSecret;
+
+  if (!secret) return res.send('Please go to /mfa/setup first.');
+
+  const isValid = authenticator.check(token, secret);
+  
+  if (isValid) {
+    req.session.mfaVerified = true;
+    res.redirect('/api/dashboard');
+  } else {
+    res.send('<h2 style="font-family: sans-serif; padding: 20px; color: red;">Invalid Token. <a href="/mfa/setup">Try again</a></h2>');
+  }
+});
+
+// 5. The Unified Dashboard (Requires SSO + MFA)
+app.get('/api/dashboard', async (req, res) => {
   if (!req.isAuthenticated()) {
     return res.status(401).json({ error: 'Unauthorized. Please log in.' });
   }
-  res.json({
-    message: 'Authentication successful!',
-    user: {
-      id: req.user.id,
-      username: req.user.username,
-      profileUrl: req.user.profileUrl
-    }
-  });
-});
 
-// The Unified Dashboard Route
-app.get('/api/dashboard', async (req, res) => {
-    // 1. The Gateway Check: Are you logged in?
-    if (!req.isAuthenticated()) {
-      return res.status(401).json({ error: 'Unauthorized. Please log in.' });
-    }
-  
-    try {
-      // 2. Service-to-Service Network Call
-      // The User Service reaches out to the Weather Service internally
-      console.log(`📡 Fetching weather data for user: ${req.user.username}`);
-      const weatherResponse = await axios.get('http://weather-service:3000/api/weather');
-      
-      // 3. Combine Identity and Data
-      res.json({
-        welcome_message: `Hello, ${req.user.username}! Here is your dashboard.`,
-        weather_data: weatherResponse.data
-      });
-    } catch (error) {
-      console.error('❌ Error contacting Weather Service:', error.message);
-      res.status(500).json({ error: 'Backend services are currently unavailable.' });
-    }
+  // Intercept the user if they haven't verified MFA yet
+  if (!req.session.mfaVerified) {
+    return res.send(`
+      <div style="font-family: sans-serif; padding: 20px;">
+        <h2>MFA Required. <a href="/mfa/setup">Click here to scan your QR code</a></h2>
+      </div>
+    `);
+  }
+
+  try {
+    const weatherResponse = await axios.get('http://weather-service:3000/api/weather');
+    res.json({
+      welcome_message: `Hello, ${req.user.username}! Your dashboard is secure.`,
+      weather_data: weatherResponse.data
+    });
+  } catch (error) {
+    console.error('❌ Error contacting Weather Service:', error.message);
+    res.status(500).json({ error: 'Backend services are currently unavailable.' });
+  }
 });
 
 app.listen(port, () => {
