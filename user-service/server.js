@@ -100,7 +100,7 @@ app.get('/api/dashboard', async (req, res) => {
       // 2. Service-to-Service Network Call
       // The User Service reaches out to the Weather Service internally
       console.log(`📡 Fetching weather data for user: ${req.user.username}`);
-      const weatherResponse = await axios.get('http://localhost:3000/api/weather');
+      const weatherResponse = await axios.get('http://weather-service:3000/api/weather');
       
       // 3. Combine Identity and Data
       res.json({

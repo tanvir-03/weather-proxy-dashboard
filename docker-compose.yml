@@ -3,3 +3,21 @@ services:
     image: redis:alpine
     ports:
       - "6379:6379"
+
+  weather-service:
+    build: ./weather-service
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env
+    depends_on:
+      - redis
+
+  user-service:
+    build: ./user-service
+    ports:
+      - "4000:4000"
+    env_file:
+      - .env
+    depends_on:
+      - weather-service
