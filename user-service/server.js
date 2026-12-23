@@ -43,7 +43,7 @@ app.get('/', (req, res) => {
       <div style="font-family: sans-serif; padding: 20px;">
         <h1>Welcome back, ${req.user.username}!</h1>
         <a href="/api/dashboard">
-          <button style="padding: 10px 20px; font-size: 16px; cursor: pointer; margin-right: 10px;">Go to My Dashboard</button>
+          <button style="padding: 10px 20px; font-size: 16px; cursor: pointer;">Go to My Dashboard</button>
         </a>
         <a href="/api/profile">
           <button style="padding: 10px 20px; font-size: 16px; cursor: pointer;">View Profile</button>

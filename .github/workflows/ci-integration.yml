@@ -1,0 +1,93 @@
+name: CI - Integration Smoke Tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# Cancel older runs automatically if you push a new commit to the same PR
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create test .env file
+        run: |
+          cat << 'EOF' > .env
+          ENVIRONMENT=test
+          PORT=3000
+          USER_PORT=4000
+          WEATHER_API_URL=https://api.open-meteo.com/v1/forecast
+          REDIS_URL=redis://redis:6379
+          SESSION_SECRET=ci-test-session-secret
+          GITHUB_CLIENT_ID=ci-dummy-client-id
+          GITHUB_CLIENT_SECRET=ci-dummy-client-secret
+          EOF
+
+      - name: Build and start microservices
+        run: docker compose up -d --build
+
+      - name: Wait for services to be ready
+        run: |
+          echo "Waiting for Weather Service (3000) and User Service (4000)..."
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:4000/ > /dev/null && curl -sf http://localhost:3000/api/weather > /dev/null; then
+              echo "Both services are up!"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Services failed to start in time."
+          exit 1
+
+      - name: Test User Service & Auth Protection
+        run: |
+          # Home page should load (200)
+          HOME_STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:4000/)
+          echo "GET / -> $HOME_STATUS"
+          [ "$HOME_STATUS" -eq 200 ]
+
+          # Protected dashboard should reject unauthenticated users (302 redirect or 401/403)
+          DASH_STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:4000/api/dashboard)
+          echo "GET /api/dashboard (unauthenticated) -> $DASH_STATUS"
+          [[ "$DASH_STATUS" =~ ^(302|401|403)$ ]]
+
+      - name: Test Weather Service & Redis Cache-Aside
+        run: |
+          # First call fetches from Open-Meteo and populates Redis
+          curl -sf http://localhost:3000/api/weather | head -c 200
+          echo ""
+
+          # Second call should succeed cleanly from cache
+          curl -sf http://localhost:3000/api/weather > /dev/null
+
+          # Verify Redis actually stored at least 1 key
+          KEYS=$(docker compose exec -T redis redis-cli DBSIZE | tr -dc '0-9')
+          echo "Redis cached keys: $KEYS"
+          [ "$KEYS" -ge 1 ]
+
+      - name: Save container logs on failure
+        if: failure()
+        run: docker compose logs > docker-logs.txt
+
+      - name: Upload failure logs artifact
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-compose-logs
+          path: docker-logs.txt
+
+      - name: Tear down containers
+        if: always()
+        run: docker compose down -v
